@@ -23,6 +23,7 @@ SERVERS = {
     "La Nueva": {"server": r"25.17.7.172\SQLEXPRESS,1400", "db": r"C:\MyBusinessDatabases\MyBusinessPOS2010.mdf"},
     "Los Güeros": {"server": r"25.71.106.101\SQLEXPRESS,1400", "db": r"C:\MyBusinessDatabase\MyBusinessPOS2010.mdf"},
     "Sur 16": {"server": r"25.36.2.227\SQLEXPRESS,1400", "db": "S16"},
+    "Maria Pistolas": {"server": r"25.29.129.162\SQLEXPRESS,1400", "db": "MARIAPISTOLAS"},
     "La Gran Monarca": {"server": r"25.36.119.112\SQLEXPRESS,1400", "db": "ERMITA"},
     "Mineros": {"server": r"25.27.27.7\SQLEXPRESS,1400", "db": "MINEROS"},
 }
@@ -65,12 +66,11 @@ def main():
 
     # Reset yesterday for this run to avoid duplicates if script was partially run
     if YESTERDAY_ISO in data['dates']:
-        data['dates'].remove(YESTERDAY_ISO)
+        idx = data['dates'].index(YESTERDAY_ISO)
+        data['dates'].pop(idx)
         for b in data['branches']:
-            if len(data['branches'][b]) >= len(data['dates']):
-                # This is a simplification; since we don't know exactly where yesterday is, 
-                # we usually just pop the last element if it corresponds to the date logic.
-                data['branches'][b].pop()
+            if len(b['values']) > idx:
+                b['values'].pop(idx)
 
     data['dates'].append(YESTERDAY_ISO)
 
@@ -85,10 +85,16 @@ def main():
             row = cursor.fetchone()
             total_sales = float(row[0]) if row and row[0] else 0.0
             
-            if branch_name in data['branches']:
-                data['branches'][branch_name].append(total_sales)
+            # Update branches list (finding the correct object by name)
+            branch_obj = next((b for b in data['branches'] if b['name'] == branch_name), None)
+            if branch_obj:
+                branch_obj['values'].append(total_sales)
             else:
-                data['branches'][branch_name] = [0.0] * (len(data['dates']) - 1) + [total_sales]
+                # Create branch if missing, padding with 0s
+                data['branches'].append({
+                    "name": branch_name,
+                    "values": [0.0] * (len(data['dates']) - 1) + [total_sales]
+                })
 
             # 2. Products (REMOVED 'Proveedor' column)
             cursor.execute(f"SELECT Descripcion, SUM(CAST(Total AS FLOAT)), SUM(CAST(Cantidad AS FLOAT)) FROM rventas WHERE CONVERT(VARCHAR, Fecha, 112) = '{YESTERDAY_SQL}' AND Nombre <> 'FALTANTES EMPLEADOS' GROUP BY Descripcion")
