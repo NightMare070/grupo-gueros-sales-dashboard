@@ -1,0 +1,160 @@
+import pyodbc
+import json
+import os
+import pandas as pd
+from datetime import datetime, timedelta
+
+# --- CONFIGURATION ---
+# Use fixed dates for this cron run as requested (Cierre Diario)
+DATE_YESTERDAY_ISO = "2026-12-25"
+DATE_YESTERDAY_SQL = "20261225"
+REPO_PATH = r"C:\Users\agente\dashboard_repo"
+CATEGORIES_PATH = r"C:\Users\agente\AppData\Local\HermesSecondBrain\Catalog\Categories_Summary.md"
+DATA_FILE = os.path.join(REPO_PATH, "dashboard_data.json")
+
+BRANCHES_CONFIG = [
+    {"name": "Centeno", "server": "25.66.11.46\\SQLEXPRESS,1400", "db": "C:\\MyBusinessDatabase\\MyBusinessPOS2010.mdf"},
+    {"name": "Dibujantes", "server": "25.47.107.243\\SQLEXPRESS,1400", "db": "ACULCO"},
+    {"name": "GC1", "server": "25.58.53.229\\SQLEXPRESS,1400", "db": "CUAJIMALPA"},
+    {"name": "GC2", "server": "25.60.248.44\\SQLEXPRESS,1400", "db": "GCII"},
+    {"name": "GC3", "server": "25.36.154.112\\SQLEXPRESS,1400", "db": "GCIII"},
+    {"name": "Xochimilco 1", "server": "25.36.200.140\\SQLEXPRESS,1400", "db": "XU"},
+    {"name": "Xochimilco 2", "server": "25.36.21.81\\SQLEXPRESS,1400", "db": "XD"},
+    {"name": "La Nueva", "server": "25.17.7.172\\SQLEXPRESS,1400", "db": "C:\\MyBusinessDatabases\\MyBusinessPOS2010.mdf"},
+    {"name": "Los Güeros", "server": "25.71.106.101\\SQLEXPRESS,1400", "db": "C:\\MyBusinessDatabase\\MyBusinessPOS2010.mdf"},
+    {"name": "Sur 16", "server": "25.36.2.227\\SQLEXPRESS,1400", "db": "S16"},
+    {"name": "Maria Pistolas", "server": "25.29.129.162\\SQLEXPRESS,1400", "db": "MARIAPISTOLAS"},
+    {"name": "Monarca", "server": "25.36.119.112\\SQLEXPRESS,1400", "db": "ERMITA"},
+    {"name": "Mineros", "server": "25.27.27.7\\SQLEXPRESS,1400", "db": "MINEROS"},
+]
+
+def parse_categories(path):
+    if not os.path.exists(path):
+        print(f"Warning: Categories file not found at {path}")
+        return {}
+    with open(path, 'r', encoding='utf-8') as f:
+        content = f.read()
+    categories = {}
+    current_cat = None
+    for line in content.splitlines():
+        line = line.strip()
+        if line.startswith('## ') and not line.startswith('## CATEGORIA'):
+            current_cat = line.replace('## ', '').strip()
+            categories[current_cat] = []
+        elif line.startswith('- ') and current_cat:
+            subcat = line.replace('- ', '').strip()
+            categories[current_cat].append(subcat)
+    for cat in categories:
+        categories[cat].sort(key=len, reverse=True)
+    return categories
+
+CAT_MAP = parse_categories(CATEGORIES_PATH)
+
+def get_category_info(description):
+    desc_upper = description.upper()
+    for cat, subcats in CAT_MAP.items():
+        for sub in subcats:
+            if sub.upper() in desc_upper:
+                return cat, sub
+    return "OTROS", "OTROS"
+
+def get_conn_str(server, db):
+    return (
+        f"DRIVER={{ODBC Driver 18 for SQL Server}};"
+        f"SERVER={server};DATABASE={db};"
+        f"UID=usuarioconsulta;PWD=Hermes2026*;"
+        f"Encrypt=no;TrustServerCertificate=yes;"
+    )
+
+def main():
+    if not os.path.exists(DATA_FILE):
+        print(f"Error: {DATA_FILE} not found")
+        return
+
+    with open(DATA_FILE, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    # 1. Update Date list
+    if DATE_YESTERDAY_ISO not in data['dates']:
+        data['dates'].append(DATE_YESTERDAY_ISO)
+
+    all_yesterday_products = {}
+
+    # 2. Extract from Branches
+    for b in BRANCHES_CONFIG:
+        name = b['name']
+        conn_str = get_conn_str(b['server'], b['db'])
+        try:
+            conn = pyodbc.connect(conn_str, timeout=15)
+            
+            # Total Daily Sales
+            query_total = f"SELECT SUM(CAST(Total AS FLOAT)) FROM rventas WHERE Fecha = '{DATE_YESTERDAY_SQL}' AND Nombre <> 'FALTANTES EMPLEADOS'"
+            res_total = conn.execute(query_total).fetchone()[0]
+            total_val = float(res_total) if res_total else 0.0
+            
+            # Update Branch data (supporting both dict and list structures)
+            if isinstance(data['branches'], dict):
+                if name in data['branches']:
+                    data['branches'][name].append(total_val)
+                else:
+                    data['branches'][name] = [0.0] * (len(data['dates']) - 1) + [total_val]
+            elif isinstance(data['branches'], list):
+                branch_found = False
+                for b_item in data['branches']:
+                    if b_item.get('name') == name:
+                        b_item['values'].append(total_val)
+                        branch_found = True
+                        break
+                if not branch_found:
+                    data['branches'].append({
+                        "name": name, 
+                        "values": [0.0] * (len(data['dates']) - 1) + [total_val]
+                    })
+            
+            # Product Details
+            query_prod = f"SELECT Articulo, Descripcion, SUM(CAST(Total AS FLOAT)) as Total FROM rventas WHERE Fecha = '{DATE_YESTERDAY_SQL}' AND Nombre <> 'FALTANTES EMPLEADOS' GROUP BY Articulo, Descripcion"
+            df_prod = pd.read_sql(query_prod, conn)
+            
+            for _, row in df_prod.iterrows():
+                art = str(row['Articulo'])
+                desc = str(row['Descripcion'])
+                val = float(row['Total'])
+                if art not in all_yesterday_products:
+                    all_yesterday_products[art] = {"desc": desc, "total": 0.0}
+                all_yesterday_products[art]['total'] += val
+            
+            conn.close()
+            print(f"Processed {name}: ${total_val:,.2f}")
+        except Exception as e:
+            print(f"Error extracting from {name}: {e}")
+
+    # 3. Update Products array
+    for art, info in all_yesterday_products.items():
+        desc = info['desc']
+        total = info['total']
+        cat, sub = get_category_info(desc)
+        
+        found = False
+        for p in data['products']:
+            if p.get('Articulo') == art:
+                p['dates'].append(total)
+                found = True
+                break
+        
+        if not found:
+            prev_dates_count = len(data['dates']) - 1
+            data['products'].append({
+                "Articulo": art,
+                "Descripcion": desc,
+                "category": cat,
+                "subcategory": sub,
+                "dates": [0.0] * prev_dates_count + [total]
+            })
+
+    # Save final JSON
+    with open(DATA_FILE, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    print("dashboard_data.json updated successfully.")
+
+if __name__ == "__main__":
+    main()
